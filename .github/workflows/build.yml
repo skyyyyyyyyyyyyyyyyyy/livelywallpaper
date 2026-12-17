@@ -232,9 +232,9 @@ jobs:
                   videoInput.expectsMediaDataInRealTime = false
 
                   let spec: [String: Any] = [
-                      kCMMetadataFormatDescriptionMetadataSpecKey_Identifier as String:
+                      "Identifier":
                           "mdta/com.apple.quicktime.still-image-time",
-                      kCMMetadataFormatDescriptionMetadataSpecKey_DataType as String:
+                      "DataType":
                           "com.apple.metadata.datatype.int8"
                   ]
                   var formatDesc: CMFormatDescription?
