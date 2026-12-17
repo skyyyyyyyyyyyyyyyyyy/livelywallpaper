@@ -5,11 +5,12 @@ jobs:
   build:
     runs-on: macos-latest
     steps:
+      - uses: actions/checkout@v4
       - name: Write project files
         run: |
-          mkdir -p LiveWall/Sources && cd LiveWall
+          mkdir -p SleepTracker/Sources && cd SleepTracker
           cat > project.yml <<'EOF_FILE'
-          name: LiveWall
+          name: SleepTracker
           options:
             bundleIdPrefix: com.example
             deploymentTarget:
@@ -20,7 +21,7 @@ jobs:
               MARKETING_VERSION: "1.0"
               CURRENT_PROJECT_VERSION: "1"
           targets:
-            LiveWall:
+            SleepTracker:
               type: application
               platform: iOS
               sources:
@@ -28,352 +29,1062 @@ jobs:
               info:
                 path: Config/Info.plist
                 properties:
-                  CFBundleDisplayName: LiveWall
+                  CFBundleDisplayName: Сон
                   UILaunchScreen: {}
                   UISupportedInterfaceOrientations:
                     - UIInterfaceOrientationPortrait
-                  NSPhotoLibraryAddUsageDescription: Приложение сохраняет созданные Live Photo в твою галерею.
+                  UIBackgroundModes:
+                    - audio
+                  NSMicrophoneUsageDescription: Микрофон нужен, чтобы записывать звуки во сне (храп, кашель и другие).
+                  UIFileSharingEnabled: true
+                  LSSupportsOpeningDocumentsInPlace: true
               settings:
                 base:
-                  PRODUCT_BUNDLE_IDENTIFIER: com.example.livewall
+                  PRODUCT_BUNDLE_IDENTIFIER: com.example.sleeptracker
                   TARGETED_DEVICE_FAMILY: "1"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
           EOF_FILE
-          cat > Sources/LiveWallApp.swift <<'EOF_FILE'
+          cat > Sources/SleepTrackerApp.swift <<'EOF_FILE'
           import SwiftUI
 
           @main
-          struct LiveWallApp: App {
+          struct SleepTrackerApp: App {
               var body: some Scene {
                   WindowGroup { ContentView() }
               }
           }
           EOF_FILE
-          cat > Sources/ContentView.swift <<'EOF_FILE'
-          import SwiftUI
-          import PhotosUI
+          cat > Sources/Models.swift <<'EOF_FILE'
+          import Foundation
 
-          struct PickedVideo: Transferable {
-              let url: URL
-              static var transferRepresentation: some TransferRepresentation {
-                  FileRepresentation(contentType: .movie) { video in
-                      SentTransferredFile(video.url)
-                  } importing: { received in
-                      let dest = FileManager.default.temporaryDirectory
-                          .appendingPathComponent("picked-\(UUID().uuidString).mov")
-                      try? FileManager.default.removeItem(at: dest)
-                      try FileManager.default.copyItem(at: received.file, to: dest)
-                      return PickedVideo(url: dest)
+          struct SleepEvent: Codable, Identifiable {
+              var id = UUID()
+              var date: Date
+              var title: String
+              var emoji: String
+              var confidence: Double
+              var clip: String?
+          }
+
+          struct CountItem: Identifiable {
+              let id: String
+              let emoji: String
+              let count: Int
+          }
+
+          struct SleepSession: Codable, Identifiable {
+              var id = UUID()
+              var start: Date
+              var end: Date?
+              var events: [SleepEvent] = []
+
+              var duration: TimeInterval { (end ?? Date()).timeIntervalSince(start) }
+
+              /// Простая оценка 0-100: чем больше событий в час, тем ниже.
+              var quality: Int? {
+                  let hours = duration / 3600
+                  guard hours >= 0.1 else { return nil }
+                  let perHour = Double(events.count) / hours
+                  return max(0, min(100, Int(100 - perHour * 4)))
+              }
+
+              var counts: [CountItem] {
+                  var dict: [String: (emoji: String, count: Int)] = [:]
+                  for e in events {
+                      let old = dict[e.title] ?? (emoji: e.emoji, count: 0)
+                      dict[e.title] = (emoji: old.emoji, count: old.count + 1)
                   }
+                  return dict
+                      .map { CountItem(id: $0.key, emoji: $0.value.emoji, count: $0.value.count) }
+                      .sorted { $0.count > $1.count }
               }
           }
 
-          struct ContentView: View {
-              @State private var item: PhotosPickerItem?
-              @State private var videoURL: URL?
-              @State private var seconds: Double = 3
-              @State private var status = "Выбери зацикленное видео или анимацию."
-              @State private var busy = false
+          func hms(_ t: TimeInterval) -> String {
+              let s = Int(max(0, t))
+              return String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+          }
 
-              var body: some View {
-                  VStack(spacing: 20) {
-                      Text("LiveWall").font(.largeTitle.bold())
+          func durText(_ t: TimeInterval) -> String {
+              let m = Int(max(0, t)) / 60
+              return "\(m / 60) ч \(m % 60) мин"
+          }
+          EOF_FILE
+          cat > Sources/Tracker.swift <<'EOF_FILE'
+          import Foundation
+          import AVFoundation
+          import SoundAnalysis
+          import UIKit
 
-                      PhotosPicker(selection: $item, matching: .videos) {
-                          Label(videoURL == nil ? "Выбрать видео" : "Видео выбрано",
-                                systemImage: "film")
-                              .frame(maxWidth: .infinity)
-                      }
-                      .buttonStyle(.bordered)
-                      .controlSize(.large)
+          struct SoundRule {
+              let keys: [String]
+              let title: String
+              let emoji: String
+              let cooldown: TimeInterval
+          }
 
-                      VStack(alignment: .leading) {
-                          Text("Длина: \(seconds, specifier: "%.1f") с")
-                          Slider(value: $seconds, in: 1...5, step: 0.5)
-                      }
+          final class Tracker: NSObject, ObservableObject, SNResultsObserving {
 
-                      Button {
-                          Task { await create() }
-                      } label: {
-                          if busy { ProgressView() } else {
-                              Text("Создать Live Photo").frame(maxWidth: .infinity)
-                          }
-                      }
-                      .buttonStyle(.borderedProminent)
-                      .controlSize(.large)
-                      .disabled(videoURL == nil || busy)
+              static let rules: [SoundRule] = [
+                  SoundRule(keys: ["snor"], title: "Храп", emoji: "😴", cooldown: 30),
+                  SoundRule(keys: ["fart", "flatul"], title: "Пуканье", emoji: "💨", cooldown: 5),
+                  SoundRule(keys: ["cough"], title: "Кашель", emoji: "🤧", cooldown: 8),
+                  SoundRule(keys: ["sneez"], title: "Чих", emoji: "🤧", cooldown: 8),
+                  SoundRule(keys: ["burp", "belch"], title: "Отрыжка", emoji: "😮", cooldown: 8),
+                  SoundRule(keys: ["hiccup"], title: "Икота", emoji: "😮", cooldown: 8),
+                  SoundRule(keys: ["speech", "whisper", "talk", "conversation", "narration"],
+                            title: "Разговор", emoji: "🗣️", cooldown: 20),
+                  SoundRule(keys: ["laugh", "giggl", "snicker", "chuckle", "chortle"],
+                            title: "Смех", emoji: "😂", cooldown: 10),
+                  SoundRule(keys: ["cry", "sobbing", "whimper", "groan", "moan", "sigh", "gasp"],
+                            title: "Стон / вздох", emoji: "😮", cooldown: 10),
+                  SoundRule(keys: ["shout", "yell", "scream"], title: "Крик", emoji: "😱", cooldown: 10),
+                  SoundRule(keys: ["door", "knock", "slam"], title: "Стук / дверь", emoji: "🚪", cooldown: 15)
+              ]
 
-                      Text(status)
-                          .font(.footnote)
-                          .foregroundStyle(.secondary)
-                          .multilineTextAlignment(.center)
+              @Published var sessions: [SleepSession] = []
+              @Published var isRunning = false
+              @Published var level: Float = 0
+              @Published var errorText: String?
+              @Published var currentID: UUID?
 
-                      Spacer()
+              private let engine = AVAudioEngine()
+              private var analyzer: SNAudioStreamAnalyzer?
+              private let analysisQueue = DispatchQueue(label: "sleep.analysis")
+              private let clipQueue = DispatchQueue(label: "sleep.clip")
+
+              // clip state, touched only on clipQueue
+              private var clipFile: AVAudioFile?
+              private var clipEndOnQueue = Date.distantPast
+
+              // main-thread state
+              private var inputFormat: AVAudioFormat?
+              private var lastLogged: [String: Date] = [:]
+              private var activeClipName: String?
+              private var activeClipUntil = Date.distantPast
+              private var clipsThisSession = 0
+              private var player: AVAudioPlayer?
+
+              // MARK: - Init / storage
+
+              private static var docs: URL {
+                  FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+              }
+              static var clipsDir: URL { docs.appendingPathComponent("clips") }
+              private var storeURL: URL { Tracker.docs.appendingPathComponent("sessions.json") }
+
+              override init() {
+                  super.init()
+                  try? FileManager.default.createDirectory(at: Tracker.clipsDir, withIntermediateDirectories: true)
+                  load()
+                  NotificationCenter.default.addObserver(
+                      forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+                  ) { [weak self] n in
+                      guard let self, self.isRunning,
+                            let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                            AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
+                      try? AVAudioSession.sharedInstance().setActive(true)
+                      try? self.engine.start()
                   }
-                  .padding()
-                  .onAppear {
-                      if let s = UserDefaults.standard.string(forKey: "lastStep"), s != "done" {
-                          status = "Прошлый запуск упал на шаге: \(s)"
-                          UserDefaults.standard.removeObject(forKey: "lastStep")
+              }
+
+              private func load() {
+                  guard let data = try? Data(contentsOf: storeURL),
+                        let list = try? JSONDecoder().decode([SleepSession].self, from: data) else { return }
+                  sessions = list.map { item in
+                      var x = item
+                      if x.end == nil { x.end = x.events.last?.date ?? x.start }
+                      return x
+                  }
+              }
+
+              func save() {
+                  if let data = try? JSONEncoder().encode(sessions) {
+                      try? data.write(to: storeURL, options: .atomic)
+                  }
+              }
+
+              func delete(_ session: SleepSession) {
+                  for e in session.events {
+                      if let c = e.clip {
+                          try? FileManager.default.removeItem(at: Tracker.clipsDir.appendingPathComponent(c))
                       }
                   }
-                  .onChange(of: item) { newItem in
-                      guard let newItem else { return }
-                      Task {
-                          if let picked = try? await newItem.loadTransferable(type: PickedVideo.self) {
-                              videoURL = picked.url
-                              status = "Готово к конвертации."
+                  sessions.removeAll { $0.id == session.id }
+                  save()
+              }
+
+              private func mutateCurrent(_ f: (inout SleepSession) -> Void) {
+                  guard let id = currentID, let i = sessions.firstIndex(where: { $0.id == id }) else { return }
+                  f(&sessions[i])
+              }
+
+              // MARK: - Start / stop
+
+              func start() {
+                  errorText = nil
+                  AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                      DispatchQueue.main.async {
+                          if granted {
+                              self.begin()
                           } else {
-                              status = "Не удалось загрузить видео."
+                              self.errorText = "Нет доступа к микрофону. Разреши его в Настройках."
                           }
                       }
                   }
               }
 
-              private func create() async {
-                  guard let url = videoURL else { return }
-                  busy = true
-                  defer { busy = false }
+              private func begin() {
                   do {
-                      status = "Конвертирую…"
-                      try await LivePhotoBuilder.makeAndSave(from: url, maxSeconds: seconds)
-                      status = "Сохранено в Фото. Открой его → Настройки → Обои → Добавить новые → Фото."
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playAndRecord, mode: .default,
+                                              options: [.mixWithOthers, .defaultToSpeaker])
+                      try session.setActive(true)
+
+                      let input = engine.inputNode
+                      let format = input.outputFormat(forBus: 0)
+                      guard format.sampleRate > 0 else {
+                          throw NSError(domain: "tracker", code: 1,
+                                        userInfo: [NSLocalizedDescriptionKey: "Микрофон недоступен"])
+                      }
+                      inputFormat = format
+
+                      let an = SNAudioStreamAnalyzer(format: format)
+                      let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
+                      try an.add(request, withObserver: self)
+                      analyzer = an
+
+                      input.removeTap(onBus: 0)
+                      input.installTap(onBus: 0, bufferSize: 8192, format: format) { [weak self] buffer, when in
+                          self?.handle(buffer: buffer, time: when)
+                      }
+                      engine.prepare()
+                      try engine.start()
+
+                      let s = SleepSession(start: Date())
+                      sessions.insert(s, at: 0)
+                      currentID = s.id
+                      lastLogged = [:]
+                      clipsThisSession = 0
+                      activeClipUntil = .distantPast
+                      isRunning = true
+                      UIApplication.shared.isIdleTimerDisabled = true
+                      save()
                   } catch {
-                      status = "Ошибка: \(error.localizedDescription)"
+                      errorText = "Не удалось начать запись: \(error.localizedDescription)"
+                  }
+              }
+
+              func stop() {
+                  engine.inputNode.removeTap(onBus: 0)
+                  engine.stop()
+                  if let a = analyzer {
+                      analysisQueue.async { a.removeAllRequests() }
+                  }
+                  analyzer = nil
+                  clipQueue.async { self.clipFile = nil }
+                  try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                  mutateCurrent { $0.end = Date() }
+                  currentID = nil
+                  isRunning = false
+                  level = 0
+                  UIApplication.shared.isIdleTimerDisabled = false
+                  save()
+              }
+
+              // MARK: - Audio thread
+
+              private func handle(buffer: AVAudioPCMBuffer, time: AVAudioTime) {
+                  let pos = time.sampleTime
+                  if let a = analyzer {
+                      analysisQueue.async { a.analyze(buffer, atAudioFramePosition: pos) }
+                  }
+                  clipQueue.async { [weak self] in self?.writeClip(buffer) }
+
+                  let r = Tracker.rms(buffer)
+                  DispatchQueue.main.async { [weak self] in
+                      guard let self = self else { return }
+                      self.level = min(1, r * 4)
+                      if r > 0.2 {
+                          self.log("Громкий звук", "🔊", Double(min(1, r * 3)), cooldown: 20)
+                      }
+                  }
+              }
+
+              private static func rms(_ buffer: AVAudioPCMBuffer) -> Float {
+                  guard let ch = buffer.floatChannelData?[0] else { return 0 }
+                  let n = Int(buffer.frameLength)
+                  if n == 0 { return 0 }
+                  var sum: Float = 0
+                  for i in 0..<n { sum += ch[i] * ch[i] }
+                  return (sum / Float(n)).squareRoot()
+              }
+
+              // MARK: - Clips (clipQueue)
+
+              private func beginClip(name: String, format: AVAudioFormat) {
+                  let url = Tracker.clipsDir.appendingPathComponent(name)
+                  let settings: [String: Any] = [
+                      AVFormatIDKey: kAudioFormatMPEG4AAC,
+                      AVSampleRateKey: format.sampleRate,
+                      AVNumberOfChannelsKey: Int(format.channelCount),
+                      AVEncoderBitRateKey: 64000
+                  ]
+                  clipFile = try? AVAudioFile(forWriting: url, settings: settings,
+                                              commonFormat: .pcmFormatFloat32, interleaved: false)
+                  clipEndOnQueue = Date().addingTimeInterval(10)
+              }
+
+              private func writeClip(_ buffer: AVAudioPCMBuffer) {
+                  guard let f = clipFile else { return }
+                  if Date() < clipEndOnQueue {
+                      try? f.write(from: buffer)
+                  } else {
+                      clipFile = nil
+                  }
+              }
+
+              // MARK: - Logging events (main thread)
+
+              private func log(_ title: String, _ emoji: String, _ conf: Double, cooldown: TimeInterval) {
+                  guard isRunning, currentID != nil else { return }
+                  let now = Date()
+                  if let last = lastLogged[title], now.timeIntervalSince(last) < cooldown { return }
+                  lastLogged[title] = now
+
+                  var clipName: String?
+                  if now < activeClipUntil {
+                      clipName = activeClipName
+                  } else if saveClipsEnabled, clipsThisSession < 120, let fmt = inputFormat {
+                      let name = UUID().uuidString + ".m4a"
+                      activeClipName = name
+                      activeClipUntil = now.addingTimeInterval(10)
+                      clipsThisSession += 1
+                      clipName = name
+                      clipQueue.async { self.beginClip(name: name, format: fmt) }
+                  }
+
+                  let event = SleepEvent(date: now, title: title, emoji: emoji,
+                                         confidence: conf, clip: clipName)
+                  mutateCurrent { $0.events.append(event) }
+                  save()
+              }
+
+              // MARK: - SNResultsObserving (analysis thread)
+
+              func request(_ request: SNRequest, didProduce result: SNResult) {
+                  guard let result = result as? SNClassificationResult else { return }
+                  for c in result.classifications where c.confidence >= 0.4 {
+                      let id = c.identifier.lowercased()
+                      for rule in Tracker.rules {
+                          if rule.keys.contains(where: { id.contains($0) }) {
+                              let conf = c.confidence
+                              DispatchQueue.main.async {
+                                  self.log(rule.title, rule.emoji, conf, cooldown: rule.cooldown)
+                              }
+                              break
+                          }
+                      }
+                  }
+              }
+
+              func request(_ request: SNRequest, didFailWithError error: Error) {
+                  DispatchQueue.main.async {
+                      self.errorText = "Ошибка анализа звука: \(error.localizedDescription)"
+                  }
+              }
+
+              func requestDidComplete(_ request: SNRequest) {}
+
+              private var saveClipsEnabled: Bool {
+                  (UserDefaults.standard.object(forKey: "saveClips") as? Bool) ?? true
+              }
+
+              func deleteAll() {
+                  let old = sessions.filter { $0.id != currentID }
+                  for s in old { delete(s) }
+              }
+
+              // MARK: - Playback
+
+              func hasClip(_ name: String?) -> Bool {
+                  guard let name = name else { return false }
+                  let path = Tracker.clipsDir.appendingPathComponent(name).path
+                  let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
+                  return (size ?? 0) > 0
+              }
+
+              func play(_ name: String) {
+                  let url = Tracker.clipsDir.appendingPathComponent(name)
+                  do {
+                      if !isRunning {
+                          try AVAudioSession.sharedInstance().setCategory(.playback)
+                          try AVAudioSession.sharedInstance().setActive(true)
+                      }
+                      player = try AVAudioPlayer(contentsOf: url)
+                      player?.play()
+                  } catch {
+                      errorText = "Не удалось воспроизвести: \(error.localizedDescription)"
                   }
               }
           }
           EOF_FILE
-          cat > Sources/LivePhotoBuilder.swift <<'EOF_FILE'
-          import AVFoundation
-          import Photos
-          import ImageIO
-          import UniformTypeIdentifiers
+          cat > Sources/Theme.swift <<'EOF_FILE'
+          import SwiftUI
 
-          enum LivePhotoError: LocalizedError {
-              case noVideoTrack
-              case stillFailed
-              case writerFailed(String)
-              case noPermission
+          extension Color {
+              static let violet = Color(red: 0.55, green: 0.36, blue: 0.96)
+              static let lilac = Color(red: 0.80, green: 0.70, blue: 1.0)
+          }
 
-              var errorDescription: String? {
-                  switch self {
-                  case .noVideoTrack: return "В файле нет видеодорожки."
-                  case .stillFailed: return "Не удалось создать ключевое фото."
-                  case .writerFailed(let m): return "Ошибка записи видео: \(m)"
-                  case .noPermission: return "Нет доступа к Фото. Разреши в Настройках."
+          struct NightBackground: View {
+              var body: some View {
+                  ZStack {
+                      LinearGradient(
+                          colors: [Color(red: 0.10, green: 0.03, blue: 0.27),
+                                   Color(red: 0.03, green: 0.01, blue: 0.12),
+                                   Color(red: 0.14, green: 0.06, blue: 0.36)],
+                          startPoint: .top, endPoint: .bottom)
+                      Circle().fill(Color.violet.opacity(0.45)).frame(width: 380, height: 380)
+                          .blur(radius: 90).offset(x: -170, y: -330)
+                      Circle().fill(Color(red: 0.45, green: 0.25, blue: 0.85).opacity(0.5))
+                          .frame(width: 340, height: 340).blur(radius: 90).offset(x: 190, y: 120)
+                      Circle().fill(Color.violet.opacity(0.5)).frame(width: 420, height: 420)
+                          .blur(radius: 110).offset(x: -60, y: 470)
+                  }
+                  .ignoresSafeArea()
+              }
+          }
+
+          extension View {
+              func glass(_ radius: CGFloat = 28) -> some View {
+                  self
+                      .background(.ultraThinMaterial,
+                                  in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                      .overlay(
+                          RoundedRectangle(cornerRadius: radius, style: .continuous)
+                              .stroke(LinearGradient(
+                                  colors: [Color.white.opacity(0.35), Color.white.opacity(0.04)],
+                                  startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
+                      )
+              }
+          }
+
+          struct MoonBubble: View {
+              var size: CGFloat = 230
+              @State private var pulse = false
+
+              var body: some View {
+                  ZStack {
+                      Circle().fill(RadialGradient(
+                          colors: [Color.violet.opacity(0.40), Color.violet.opacity(0.10), Color.clear],
+                          center: .center, startRadius: 0, endRadius: size * 0.62))
+                      Circle().stroke(LinearGradient(
+                          colors: [Color.white.opacity(0.8), Color.violet.opacity(0.15), Color.violet.opacity(0.9)],
+                          startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 2)
+                      Image(systemName: "moon.fill")
+                          .font(.system(size: size * 0.42))
+                          .foregroundStyle(LinearGradient(
+                              colors: [Color.white, Color.lilac, Color.violet],
+                              startPoint: .top, endPoint: .bottom))
+                          .shadow(color: Color.violet.opacity(0.9), radius: 24)
+                      Image(systemName: "sparkle").font(.system(size: size * 0.07))
+                          .foregroundStyle(Color.lilac).offset(x: size * 0.25, y: -size * 0.28)
+                      Image(systemName: "sparkle").font(.system(size: size * 0.05))
+                          .foregroundStyle(Color.lilac).offset(x: size * 0.2, y: -size * 0.12)
+                      Image(systemName: "sparkle").font(.system(size: size * 0.04))
+                          .foregroundStyle(Color.lilac.opacity(0.8)).offset(x: -size * 0.3, y: size * 0.2)
+                  }
+                  .frame(width: size, height: size)
+                  .scaleEffect(pulse ? 1.03 : 0.98)
+                  .onAppear {
+                      withAnimation(.easeInOut(duration: 3).repeatForever(autoreverses: true)) {
+                          pulse = true
+                      }
                   }
               }
           }
 
-          enum LivePhotoBuilder {
+          struct GlassButton: View {
+              let title: String
+              let icon: String
+              let tint: Color
+              let action: () -> Void
 
-              static func mark(_ step: String) {
-                  UserDefaults.standard.set(step, forKey: "lastStep")
-                  UserDefaults.standard.synchronize()
+              var body: some View {
+                  Button(action: action) {
+                      HStack(spacing: 12) {
+                          Image(systemName: icon)
+                          Text(title).font(.title3.weight(.medium))
+                      }
+                      .foregroundStyle(Color.white)
+                      .frame(maxWidth: .infinity)
+                      .padding(.vertical, 22)
+                      .background(
+                          Capsule().fill(LinearGradient(
+                              colors: [tint.opacity(0.65), tint.opacity(0.25)],
+                              startPoint: .topLeading, endPoint: .bottomTrailing))
+                      )
+                      .overlay(
+                          Capsule().stroke(LinearGradient(
+                              colors: [Color.white.opacity(0.5), Color.white.opacity(0.05)],
+                              startPoint: .top, endPoint: .bottom), lineWidth: 1)
+                      )
+                  }
+              }
+          }
+
+          struct IconButton: View {
+              let system: String
+              let action: () -> Void
+
+              var body: some View {
+                  Button(action: action) {
+                      Image(systemName: system)
+                          .font(.system(size: 22, weight: .semibold))
+                          .foregroundStyle(Color.lilac)
+                          .frame(width: 54, height: 54)
+                          .glass(18)
+                  }
+              }
+          }
+
+          struct QualityRing: View {
+              let value: Int
+
+              var body: some View {
+                  ZStack {
+                      Circle().stroke(Color.white.opacity(0.15), lineWidth: 5)
+                      Circle().trim(from: 0, to: CGFloat(value) / 100)
+                          .stroke(Color.violet, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                          .rotationEffect(.degrees(-90))
+                  }
+              }
+          }
+
+          struct LevelBar: View {
+              let level: Float
+
+              var body: some View {
+                  GeometryReader { g in
+                      ZStack(alignment: .leading) {
+                          Capsule().fill(Color.white.opacity(0.12))
+                          Capsule().fill(LinearGradient(
+                              colors: [Color.violet, Color.lilac],
+                              startPoint: .leading, endPoint: .trailing))
+                              .frame(width: max(8, g.size.width * CGFloat(level)))
+                      }
+                  }
+                  .frame(height: 10)
+                  .animation(.easeOut(duration: 0.15), value: level)
+              }
+          }
+
+          struct GlassTabBar: View {
+              @Binding var selection: Int
+              private let titles = ["Главная", "Статистика", "Советы", "Профиль"]
+              private let icons = ["house.fill", "chart.bar.fill", "moon.stars.fill", "person.fill"]
+
+              var body: some View {
+                  HStack(spacing: 0) {
+                      ForEach(0..<4, id: \.self) { i in
+                          Button {
+                              selection = i
+                          } label: {
+                              VStack(spacing: 4) {
+                                  Image(systemName: icons[i]).font(.system(size: 22))
+                                  Text(titles[i]).font(.caption2)
+                              }
+                              .foregroundStyle(selection == i ? Color.lilac : Color.white.opacity(0.55))
+                              .frame(maxWidth: .infinity)
+                              .padding(.vertical, 10)
+                              .background(
+                                  Capsule()
+                                      .fill(selection == i ? Color.violet.opacity(0.35) : Color.clear)
+                              )
+                              .overlay(
+                                  Capsule()
+                                      .stroke(selection == i ? Color.white.opacity(0.25) : Color.clear, lineWidth: 1)
+                              )
+                          }
+                      }
+                  }
+                  .padding(6)
+                  .glass(36)
+              }
+          }
+          EOF_FILE
+          cat > Sources/ContentView.swift <<'EOF_FILE'
+          import SwiftUI
+
+          struct ContentView: View {
+              @StateObject private var tracker = Tracker()
+              @State private var tab = 0
+              @State private var showSettings = false
+
+              var body: some View {
+                  ZStack {
+                      switch tab {
+                      case 0: HomeView(tab: $tab, showSettings: $showSettings)
+                      case 1: StatsView()
+                      case 2: TipsView()
+                      default: ProfileView()
+                      }
+                  }
+                  .safeAreaInset(edge: .bottom) {
+                      GlassTabBar(selection: $tab)
+                          .padding(.horizontal, 16)
+                          .padding(.bottom, 6)
+                  }
+                  .background(NightBackground())
+                  .environmentObject(tracker)
+                  .preferredColorScheme(.dark)
+                  .sheet(isPresented: $showSettings) { SettingsSheet() }
+              }
+          }
+          EOF_FILE
+          cat > Sources/Screens.swift <<'EOF_FILE'
+          import SwiftUI
+          import Charts
+
+          // MARK: - Home
+
+          struct HomeView: View {
+              @EnvironmentObject var t: Tracker
+              @Binding var tab: Int
+              @Binding var showSettings: Bool
+
+              var current: SleepSession? { t.sessions.first(where: { $0.id == t.currentID }) }
+              var last: SleepSession? { t.sessions.first(where: { $0.id != t.currentID }) }
+
+              var body: some View {
+                  ScrollView(showsIndicators: false) {
+                      VStack(spacing: 22) {
+                          HStack {
+                              IconButton(system: "gearshape.fill") { showSettings = true }
+                              Spacer()
+                              IconButton(system: "chart.bar.fill") { tab = 1 }
+                          }
+                          MoonBubble(size: current == nil ? 230 : 160)
+
+                          if let s = current {
+                              running(s)
+                          } else {
+                              idle
+                          }
+
+                          if let e = t.errorText {
+                              Text(e).font(.footnote).foregroundStyle(Color.red)
+                                  .multilineTextAlignment(.center)
+                          }
+                      }
+                      .padding(.horizontal, 20)
+                      .padding(.top, 8)
+                      .padding(.bottom, 16)
+                  }
               }
 
-              static func makeAndSave(from sourceURL: URL, maxSeconds: Double) async throws {
-                  mark("1 доступ к Фото")
-                  let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-                  guard status == .authorized || status == .limited else { throw LivePhotoError.noPermission }
-
-                  let id = UUID().uuidString
-                  let tmp = FileManager.default.temporaryDirectory
-                  let videoOut = tmp.appendingPathComponent("\(id).mov")
-                  let photoOut = tmp.appendingPathComponent("\(id).jpg")
-                  defer {
-                      try? FileManager.default.removeItem(at: videoOut)
-                      try? FileManager.default.removeItem(at: photoOut)
+              @ViewBuilder var idle: some View {
+                  VStack(spacing: 10) {
+                      Text("Спокойной ночи!")
+                          .font(.system(size: 32, weight: .semibold))
+                          .foregroundStyle(Color.lilac)
+                      Text("Положите телефон у подушки и начните запись.\nУтром увидите, что происходило ночью")
+                          .multilineTextAlignment(.center)
+                          .foregroundStyle(Color.lilac.opacity(0.75))
                   }
-
-                  mark("2 чтение видео")
-                  let asset = AVURLAsset(url: sourceURL)
-                  let duration = try await asset.load(.duration)
-                  let secs = duration.seconds.isFinite && duration.seconds > 0 ? duration.seconds : maxSeconds
-                  let limit = CMTime(seconds: min(maxSeconds, secs), preferredTimescale: 600)
-
-                  try await writeVideo(asset: asset, limit: limit, identifier: id, to: videoOut)
-                  mark("8 ключевое фото")
-                  try await writeStill(asset: asset, identifier: id, to: photoOut)
-                  mark("9 сохранение в Фото")
-                  try await save(photo: photoOut, video: videoOut)
-                  mark("done")
+                  GlassButton(title: "Начать сон", icon: "play.fill", tint: Color.violet) { t.start() }
+                  lastCard
               }
 
-              // MARK: - Still image
-
-              private static func writeStill(asset: AVAsset, identifier: String, to url: URL) async throws {
-                  let gen = AVAssetImageGenerator(asset: asset)
-                  gen.appliesPreferredTrackTransform = true
-                  gen.requestedTimeToleranceBefore = .zero
-                  gen.requestedTimeToleranceAfter = .zero
-                  let (cg, _) = try await gen.image(at: .zero)
-
-                  guard let dest = CGImageDestinationCreateWithURL(
-                      url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
-                      throw LivePhotoError.stillFailed
-                  }
-                  let props: [String: Any] = [
-                      kCGImagePropertyMakerAppleDictionary as String: ["17": identifier],
-                      kCGImageDestinationLossyCompressionQuality as String: 0.95
-                  ]
-                  CGImageDestinationAddImage(dest, cg, props as CFDictionary)
-                  guard CGImageDestinationFinalize(dest) else { throw LivePhotoError.stillFailed }
-              }
-
-              // MARK: - Video
-
-              private static func writeVideo(asset: AVAsset, limit: CMTime,
-                                             identifier: String, to url: URL) async throws {
-                  mark("3 дорожка видео")
-                  guard let track = try await asset.loadTracks(withMediaType: .video).first else {
-                      throw LivePhotoError.noVideoTrack
-                  }
-                  let size = try await track.load(.naturalSize)
-                  let transform = try await track.load(.preferredTransform)
-                  let w = max(2, Int(size.width) / 2 * 2)
-                  let h = max(2, Int(size.height) / 2 * 2)
-
-                  mark("4 reader")
-                  let reader = try AVAssetReader(asset: asset)
-                  reader.timeRange = CMTimeRange(start: .zero, duration: limit)
-                  let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
-                      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-                  ])
-                  output.alwaysCopiesSampleData = false
-                  guard reader.canAdd(output) else { throw LivePhotoError.writerFailed("reader.canAdd") }
-                  reader.add(output)
-
-                  mark("5 writer")
-                  try? FileManager.default.removeItem(at: url)
-                  let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-                  writer.metadata = [contentIdentifierItem(identifier)]
-
-                  let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
-                      AVVideoCodecKey: AVVideoCodecType.h264,
-                      AVVideoWidthKey: w,
-                      AVVideoHeightKey: h,
-                      AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 12_000_000]
-                  ])
-                  videoInput.transform = transform
-                  videoInput.expectsMediaDataInRealTime = false
-
-                  mark("6 metadata track")
-                  let spec: [String: Any] = [
-                      "Identifier": "mdta/com.apple.quicktime.still-image-time",
-                      "DataType": "com.apple.metadata.datatype.int8"
-                  ]
-                  var formatDesc: CMFormatDescription?
-                  let st = CMMetadataFormatDescriptionCreateWithMetadataSpecifications(
-                      allocator: kCFAllocatorDefault,
-                      metadataType: kCMMetadataFormatType_Boxed,
-                      metadataSpecifications: [spec] as CFArray,
-                      formatDescriptionOut: &formatDesc)
-                  guard st == noErr, let formatDesc else {
-                      throw LivePhotoError.writerFailed("metadata format \(st)")
-                  }
-                  let metaInput = AVAssetWriterInput(mediaType: .metadata, outputSettings: nil,
-                                                     sourceFormatHint: formatDesc)
-                  let adaptor = AVAssetWriterInputMetadataAdaptor(assetWriterInput: metaInput)
-
-                  guard writer.canAdd(videoInput) else { throw LivePhotoError.writerFailed("canAdd video") }
-                  writer.add(videoInput)
-                  guard writer.canAdd(metaInput) else { throw LivePhotoError.writerFailed("canAdd meta") }
-                  writer.add(metaInput)
-
-                  mark("7a start writing")
-                  guard writer.startWriting() else {
-                      throw LivePhotoError.writerFailed(writer.error?.localizedDescription ?? "startWriting")
-                  }
-                  writer.startSession(atSourceTime: .zero)
-                  mark("7b start reading")
-                  guard reader.startReading() else {
-                      throw LivePhotoError.writerFailed(reader.error?.localizedDescription ?? "startReading")
-                  }
-
-                  mark("7c metadata append")
-                  let group = AVTimedMetadataGroup(
-                      items: [stillImageTimeItem()],
-                      timeRange: CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 30)))
-                  if metaInput.isReadyForMoreMediaData {
-                      adaptor.append(group)
-                  }
-                  metaInput.markAsFinished()
-
-                  mark("7d frames")
-                  let queue = DispatchQueue(label: "livewall.writer")
-                  await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                      videoInput.requestMediaDataWhenReady(on: queue) {
-                          while videoInput.isReadyForMoreMediaData {
-                              if let buf = output.copyNextSampleBuffer() {
-                                  if !videoInput.append(buf) {
-                                      videoInput.markAsFinished()
-                                      cont.resume()
-                                      return
-                                  }
-                              } else {
-                                  videoInput.markAsFinished()
-                                  cont.resume()
-                                  return
+              var lastCard: some View {
+                  HStack(spacing: 14) {
+                      Image(systemName: "moon.fill")
+                          .font(.title2)
+                          .foregroundStyle(Color.lilac)
+                          .frame(width: 46, height: 46)
+                          .background(Circle().fill(Color.white.opacity(0.12)))
+                      VStack(alignment: .leading, spacing: 4) {
+                          Text("Последний сон").font(.subheadline).foregroundStyle(Color.lilac.opacity(0.8))
+                          if let s = last {
+                              Text(durText(s.duration))
+                                  .font(.system(size: 26, weight: .semibold))
+                                  .foregroundStyle(Color.white)
+                              Text("В \(s.start.formatted(date: .omitted, time: .shortened)) — До \((s.end ?? s.start).formatted(date: .omitted, time: .shortened))")
+                                  .font(.footnote).foregroundStyle(Color.lilac.opacity(0.7))
+                          } else {
+                              Text("Пока нет записей").foregroundStyle(Color.white)
+                          }
+                      }
+                      Spacer()
+                      if let s = last, let q = s.quality {
+                          VStack(alignment: .trailing, spacing: 4) {
+                              Text("Качество").font(.caption).foregroundStyle(Color.lilac.opacity(0.8))
+                              HStack(spacing: 8) {
+                                  Text("\(q)%").font(.title3.weight(.medium)).foregroundStyle(Color.white)
+                                  QualityRing(value: q).frame(width: 34, height: 34)
                               }
                           }
                       }
                   }
-                  mark("7e finish")
-                  await writer.finishWriting()
-                  if writer.status != .completed {
-                      throw LivePhotoError.writerFailed(writer.error?.localizedDescription ?? "finish")
+                  .padding(18)
+                  .glass(30)
+              }
+
+              @ViewBuilder func running(_ s: SleepSession) -> some View {
+                  VStack(spacing: 6) {
+                      Text("Идёт запись")
+                          .font(.system(size: 28, weight: .semibold))
+                          .foregroundStyle(Color.lilac)
+                      TimelineView(.periodic(from: .now, by: 1)) { _ in
+                          Text(hms(Date().timeIntervalSince(s.start)))
+                              .font(.system(size: 46, weight: .thin, design: .monospaced))
+                              .foregroundStyle(Color.white)
+                      }
                   }
+                  LevelBar(level: t.level)
+
+                  if !s.counts.isEmpty {
+                      ScrollView(.horizontal, showsIndicators: false) {
+                          HStack {
+                              ForEach(s.counts) { c in
+                                  Text("\(c.emoji) \(c.id): \(c.count)")
+                                      .foregroundStyle(Color.white)
+                                      .padding(.horizontal, 12).padding(.vertical, 6)
+                                      .background(Capsule().fill(Color.violet.opacity(0.35)))
+                              }
+                          }
+                      }
+                  }
+
+                  if !s.events.isEmpty {
+                      VStack(spacing: 0) {
+                          ForEach(Array(s.events.reversed().prefix(5))) { e in
+                              EventRow(e: e).padding(.vertical, 8)
+                          }
+                      }
+                      .padding(.horizontal, 16).padding(.vertical, 6)
+                      .glass(26)
+                  }
+
+                  GlassButton(title: "Закончить сон", icon: "stop.fill",
+                              tint: Color(red: 0.9, green: 0.25, blue: 0.4)) { t.stop() }
               }
+          }
 
-              private static func contentIdentifierItem(_ id: String) -> AVMetadataItem {
-                  let item = AVMutableMetadataItem()
-                  item.keySpace = .quickTimeMetadata
-                  item.key = AVMetadataKey.quickTimeMetadataKeyContentIdentifier as NSString
-                  item.value = id as NSString
-                  item.dataType = "com.apple.metadata.datatype.UTF-8"
-                  return item
-              }
+          struct EventRow: View {
+              @EnvironmentObject var t: Tracker
+              let e: SleepEvent
 
-              private static func stillImageTimeItem() -> AVMetadataItem {
-                  let item = AVMutableMetadataItem()
-                  item.keySpace = .quickTimeMetadata
-                  item.key = "com.apple.quicktime.still-image-time" as NSString
-                  item.value = 0 as NSNumber
-                  item.dataType = "com.apple.metadata.datatype.int8"
-                  return item
-              }
-
-              // MARK: - Save
-
-              private static func save(photo: URL, video: URL) async throws {
-                  try await PHPhotoLibrary.shared().performChanges {
-                      let req = PHAssetCreationRequest.forAsset()
-                      req.addResource(with: .photo, fileURL: photo, options: nil)
-                      let opts = PHAssetResourceCreationOptions()
-                      opts.shouldMoveFile = false
-                      req.addResource(with: .pairedVideo, fileURL: video, options: opts)
+              var body: some View {
+                  HStack {
+                      Text(e.emoji).font(.title2)
+                      VStack(alignment: .leading) {
+                          Text(e.title).foregroundStyle(Color.white)
+                          Text(e.date.formatted(date: .omitted, time: .standard))
+                              .font(.caption).foregroundStyle(Color.lilac.opacity(0.7))
+                      }
+                      Spacer()
+                      if let c = e.clip, t.hasClip(c) {
+                          Button {
+                              t.play(c)
+                          } label: {
+                              Image(systemName: "play.circle.fill").font(.title2).foregroundStyle(Color.lilac)
+                          }
+                          .buttonStyle(.plain)
+                      }
                   }
               }
           }
+
+          // MARK: - Stats
+
+          struct NightBar: Identifiable {
+              let id: UUID
+              let label: String
+              let count: Int
+          }
+
+          struct HourBucket: Identifiable {
+              let id: String
+              let count: Int
+          }
+
+          struct StatsView: View {
+              @EnvironmentObject var t: Tracker
+              @State private var selected: SleepSession?
+
+              var finished: [SleepSession] { t.sessions.filter { $0.id != t.currentID } }
+
+              var bars: [NightBar] {
+                  finished.prefix(7).reversed().map { s in
+                      NightBar(id: s.id,
+                               label: s.start.formatted(.dateTime.day().month(.abbreviated)),
+                               count: s.events.count)
+                  }
+              }
+
+              var body: some View {
+                  if let s = selected {
+                      SessionDetail(session: s) { selected = nil }
+                  } else {
+                      list
+                  }
+              }
+
+              var list: some View {
+                  ScrollView(showsIndicators: false) {
+                      VStack(alignment: .leading, spacing: 16) {
+                          Text("Статистика").font(.largeTitle.bold()).foregroundStyle(Color.white)
+
+                          if finished.isEmpty {
+                              Text("Пока нет записанных ночей. Начни запись на главной.")
+                                  .foregroundStyle(Color.lilac.opacity(0.8))
+                                  .padding(18).frame(maxWidth: .infinity, alignment: .leading).glass(24)
+                          } else {
+                              VStack(alignment: .leading, spacing: 10) {
+                                  Text("События за последние ночи")
+                                      .font(.subheadline).foregroundStyle(Color.lilac.opacity(0.8))
+                                  Chart(bars) { b in
+                                      BarMark(x: .value("Ночь", b.label), y: .value("Событий", b.count))
+                                          .foregroundStyle(Color.violet)
+                                  }
+                                  .frame(height: 150)
+                              }
+                              .padding(18).glass(26)
+                          }
+
+                          ForEach(finished) { s in
+                              Button { selected = s } label: { card(s) }
+                                  .buttonStyle(.plain)
+                                  .contextMenu {
+                                      Button("Удалить", role: .destructive) { t.delete(s) }
+                                  }
+                          }
+                      }
+                      .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 16)
+                  }
+              }
+
+              func card(_ s: SleepSession) -> some View {
+                  HStack(spacing: 12) {
+                      VStack(alignment: .leading, spacing: 4) {
+                          Text(s.start.formatted(date: .abbreviated, time: .shortened))
+                              .foregroundStyle(Color.white)
+                          Text("\(durText(s.duration)) · событий: \(s.events.count)")
+                              .font(.footnote).foregroundStyle(Color.lilac.opacity(0.75))
+                      }
+                      Spacer()
+                      if let q = s.quality {
+                          Text("\(q)%").foregroundStyle(Color.white)
+                          QualityRing(value: q).frame(width: 30, height: 30)
+                      }
+                      Image(systemName: "chevron.right").foregroundStyle(Color.lilac.opacity(0.6))
+                  }
+                  .padding(16).glass(24)
+              }
+          }
+
+          struct SessionDetail: View {
+              @EnvironmentObject var t: Tracker
+              let session: SleepSession
+              let onBack: () -> Void
+
+              var buckets: [HourBucket] {
+                  var dict: [Date: Int] = [:]
+                  for e in session.events {
+                      let h = Calendar.current.dateInterval(of: .hour, for: e.date)?.start ?? e.date
+                      dict[h, default: 0] += 1
+                  }
+                  return dict.keys.sorted().map { k in
+                      HourBucket(id: k.formatted(date: .omitted, time: .shortened), count: dict[k] ?? 0)
+                  }
+              }
+
+              var body: some View {
+                  ScrollView(showsIndicators: false) {
+                      VStack(alignment: .leading, spacing: 16) {
+                          Button(action: onBack) {
+                              Label("Назад", systemImage: "chevron.left").foregroundStyle(Color.lilac)
+                          }
+                          Text(session.start.formatted(date: .long, time: .omitted))
+                              .font(.title.bold()).foregroundStyle(Color.white)
+
+                          VStack(alignment: .leading, spacing: 10) {
+                              Text("Длительность: \(durText(session.duration))").foregroundStyle(Color.white)
+                              if let q = session.quality {
+                                  Text("Качество: \(q)%").foregroundStyle(Color.white)
+                              }
+                              if session.events.isEmpty {
+                                  Text("Событий не было").foregroundStyle(Color.lilac.opacity(0.8))
+                              }
+                              ForEach(session.counts) { c in
+                                  Text("\(c.emoji) \(c.id): \(c.count)").foregroundStyle(Color.white)
+                              }
+                          }
+                          .padding(18).frame(maxWidth: .infinity, alignment: .leading).glass(26)
+
+                          if !session.events.isEmpty {
+                              VStack(alignment: .leading, spacing: 10) {
+                                  Text("События по часам")
+                                      .font(.subheadline).foregroundStyle(Color.lilac.opacity(0.8))
+                                  Chart(buckets) { b in
+                                      BarMark(x: .value("Час", b.id), y: .value("Событий", b.count))
+                                          .foregroundStyle(Color.violet)
+                                  }
+                                  .frame(height: 150)
+                              }
+                              .padding(18).glass(26)
+
+                              VStack(spacing: 0) {
+                                  ForEach(session.events) { e in EventRow(e: e).padding(.vertical, 8) }
+                              }
+                              .padding(.horizontal, 16).padding(.vertical, 6).glass(26)
+                          }
+                      }
+                      .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 16)
+                  }
+              }
+          }
+
+          // MARK: - Tips
+
+          struct TipsView: View {
+              private let tips: [(String, String)] = [
+                  ("🕙", "Ложитесь и вставайте примерно в одно и то же время, даже в выходные."),
+                  ("🌡️", "Проветрите комнату перед сном: прохладный воздух помогает заснуть."),
+                  ("📵", "Уберите экраны за час до сна, свет от них мешает засыпанию."),
+                  ("☕", "Кофе и крепкий чай лучше не пить во второй половине дня."),
+                  ("🍽️", "Не ешьте плотно за 2-3 часа до сна."),
+                  ("🛌", "Если вы храпите, попробуйте спать на боку и с приподнятой подушкой."),
+                  ("🩺", "Если храп громкий и сопровождается паузами в дыхании, стоит показаться врачу.")
+              ]
+
+              var body: some View {
+                  ScrollView(showsIndicators: false) {
+                      VStack(alignment: .leading, spacing: 14) {
+                          Text("Советы").font(.largeTitle.bold()).foregroundStyle(Color.white)
+                          ForEach(0..<tips.count, id: \.self) { i in
+                              HStack(alignment: .top, spacing: 14) {
+                                  Text(tips[i].0).font(.title2)
+                                  Text(tips[i].1).foregroundStyle(Color.white)
+                                  Spacer(minLength: 0)
+                              }
+                              .padding(16).glass(24)
+                          }
+                      }
+                      .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 16)
+                  }
+              }
+          }
+
+          // MARK: - Profile
+
+          struct ProfileView: View {
+              @EnvironmentObject var t: Tracker
+              @State private var confirm = false
+
+              var finished: [SleepSession] { t.sessions.filter { $0.id != t.currentID } }
+              var totalEvents: Int { finished.reduce(0) { $0 + $1.events.count } }
+              var avgDuration: TimeInterval {
+                  finished.isEmpty ? 0 : finished.reduce(0) { $0 + $1.duration } / Double(finished.count)
+              }
+              var topSound: String {
+                  var dict: [String: Int] = [:]
+                  for s in finished { for e in s.events { dict[e.emoji + " " + e.title, default: 0] += 1 } }
+                  return dict.max(by: { $0.value < $1.value })?.key ?? "—"
+              }
+
+              func row(_ title: String, _ value: String) -> some View {
+                  HStack {
+                      Text(title).foregroundStyle(Color.lilac.opacity(0.8))
+                      Spacer()
+                      Text(value).foregroundStyle(Color.white)
+                  }
+              }
+
+              var body: some View {
+                  ScrollView(showsIndicators: false) {
+                      VStack(alignment: .leading, spacing: 16) {
+                          Text("Профиль").font(.largeTitle.bold()).foregroundStyle(Color.white)
+
+                          VStack(spacing: 14) {
+                              row("Ночей записано", "\(finished.count)")
+                              row("Всего событий", "\(totalEvents)")
+                              row("Средняя длительность", durText(avgDuration))
+                              row("Чаще всего", topSound)
+                          }
+                          .padding(18).glass(26)
+
+                          Button(role: .destructive) { confirm = true } label: {
+                              Text("Удалить все данные")
+                                  .frame(maxWidth: .infinity).padding(.vertical, 16)
+                                  .glass(24)
+                          }
+                          .foregroundStyle(Color(red: 1, green: 0.45, blue: 0.55))
+                      }
+                      .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 16)
+                  }
+                  .confirmationDialog("Удалить все записи и аудиоклипы?", isPresented: $confirm,
+                                      titleVisibility: .visible) {
+                      Button("Удалить", role: .destructive) { t.deleteAll() }
+                      Button("Отмена", role: .cancel) {}
+                  }
+              }
+          }
+
+          // MARK: - Settings
+
+          struct SettingsSheet: View {
+              @AppStorage("saveClips") private var saveClips = true
+              @Environment(\.dismiss) private var dismiss
+
+              var body: some View {
+                  ZStack {
+                      NightBackground()
+                      VStack(alignment: .leading, spacing: 18) {
+                          HStack {
+                              Text("Настройки").font(.title.bold()).foregroundStyle(Color.white)
+                              Spacer()
+                              Button("Готово") { dismiss() }.foregroundStyle(Color.lilac)
+                          }
+                          Toggle("Сохранять аудиоклипы событий", isOn: $saveClips)
+                              .tint(Color.violet)
+                              .foregroundStyle(Color.white)
+                              .padding(16).glass(22)
+                          Text("Клип длится 10 секунд и начинается с момента события. Клипы занимают немного места, их можно удалить в разделе «Профиль».")
+                              .font(.footnote).foregroundStyle(Color.lilac.opacity(0.7))
+                          Spacer()
+                      }
+                      .padding(20)
+                  }
+                  .preferredColorScheme(.dark)
+              }
+          }
           EOF_FILE
+          if [ -f "$GITHUB_WORKSPACE/icon-1024.png" ]; then
+            mkdir -p Sources/Assets.xcassets/AppIcon.appiconset
+            cp "$GITHUB_WORKSPACE/icon-1024.png" Sources/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+            echo '{"info":{"author":"xcode","version":1}}' > Sources/Assets.xcassets/Contents.json
+            echo '{"images":[{"filename":"icon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > Sources/Assets.xcassets/AppIcon.appiconset/Contents.json
+          fi
       - name: Install XcodeGen and generate project
         run: |
           brew install xcodegen
-          cd LiveWall && xcodegen generate
+          cd SleepTracker && xcodegen generate
       - name: Build unsigned
         run: |
-          cd LiveWall
-          xcodebuild -project LiveWall.xcodeproj -scheme LiveWall \
+          cd SleepTracker
+          xcodebuild -project SleepTracker.xcodeproj -scheme SleepTracker \
             -configuration Release -sdk iphoneos -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
       - name: Package IPA
         run: |
-          cd LiveWall
+          cd SleepTracker
           mkdir Payload
-          cp -r build/Build/Products/Release-iphoneos/LiveWall.app Payload/
-          zip -r LiveWall.ipa Payload
+          cp -r build/Build/Products/Release-iphoneos/SleepTracker.app Payload/
+          zip -r SleepTracker.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: LiveWall-ipa
-          path: LiveWall/LiveWall.ipa
+          name: SleepTracker-ipa
+          path: SleepTracker/SleepTracker.ipa
