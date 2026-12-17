@@ -1,0 +1,379 @@
+name: Build IPA
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Write project files
+        run: |
+          mkdir -p LiveWall/Sources && cd LiveWall
+          cat > project.yml <<'EOF_FILE'
+          name: LiveWall
+          options:
+            bundleIdPrefix: com.example
+            deploymentTarget:
+              iOS: "16.0"
+          settings:
+            base:
+              SWIFT_VERSION: "5.0"
+              MARKETING_VERSION: "1.0"
+              CURRENT_PROJECT_VERSION: "1"
+          targets:
+            LiveWall:
+              type: application
+              platform: iOS
+              sources:
+                - Sources
+              info:
+                path: Config/Info.plist
+                properties:
+                  CFBundleDisplayName: LiveWall
+                  UILaunchScreen: {}
+                  UISupportedInterfaceOrientations:
+                    - UIInterfaceOrientationPortrait
+                  NSPhotoLibraryAddUsageDescription: Приложение сохраняет созданные Live Photo в твою галерею.
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.example.livewall
+                  TARGETED_DEVICE_FAMILY: "1"
+          EOF_FILE
+          cat > Sources/LiveWallApp.swift <<'EOF_FILE'
+          import SwiftUI
+
+          @main
+          struct LiveWallApp: App {
+              var body: some Scene {
+                  WindowGroup { ContentView() }
+              }
+          }
+          EOF_FILE
+          cat > Sources/ContentView.swift <<'EOF_FILE'
+          import SwiftUI
+          import PhotosUI
+
+          struct PickedVideo: Transferable {
+              let url: URL
+              static var transferRepresentation: some TransferRepresentation {
+                  FileRepresentation(contentType: .movie) { video in
+                      SentTransferredFile(video.url)
+                  } importing: { received in
+                      let dest = FileManager.default.temporaryDirectory
+                          .appendingPathComponent("picked-\(UUID().uuidString).mov")
+                      try? FileManager.default.removeItem(at: dest)
+                      try FileManager.default.copyItem(at: received.file, to: dest)
+                      return PickedVideo(url: dest)
+                  }
+              }
+          }
+
+          struct ContentView: View {
+              @State private var item: PhotosPickerItem?
+              @State private var videoURL: URL?
+              @State private var seconds: Double = 3
+              @State private var status = "Выбери зацикленное видео или анимацию."
+              @State private var busy = false
+
+              var body: some View {
+                  VStack(spacing: 20) {
+                      Text("LiveWall").font(.largeTitle.bold())
+
+                      PhotosPicker(selection: $item, matching: .videos) {
+                          Label(videoURL == nil ? "Выбрать видео" : "Видео выбрано",
+                                systemImage: "film")
+                              .frame(maxWidth: .infinity)
+                      }
+                      .buttonStyle(.bordered)
+                      .controlSize(.large)
+
+                      VStack(alignment: .leading) {
+                          Text("Длина: \(seconds, specifier: "%.1f") с")
+                          Slider(value: $seconds, in: 1...5, step: 0.5)
+                      }
+
+                      Button {
+                          Task { await create() }
+                      } label: {
+                          if busy { ProgressView() } else {
+                              Text("Создать Live Photo").frame(maxWidth: .infinity)
+                          }
+                      }
+                      .buttonStyle(.borderedProminent)
+                      .controlSize(.large)
+                      .disabled(videoURL == nil || busy)
+
+                      Text(status)
+                          .font(.footnote)
+                          .foregroundStyle(.secondary)
+                          .multilineTextAlignment(.center)
+
+                      Spacer()
+                  }
+                  .padding()
+                  .onAppear {
+                      if let s = UserDefaults.standard.string(forKey: "lastStep"), s != "done" {
+                          status = "Прошлый запуск упал на шаге: \(s)"
+                          UserDefaults.standard.removeObject(forKey: "lastStep")
+                      }
+                  }
+                  .onChange(of: item) { newItem in
+                      guard let newItem else { return }
+                      Task {
+                          if let picked = try? await newItem.loadTransferable(type: PickedVideo.self) {
+                              videoURL = picked.url
+                              status = "Готово к конвертации."
+                          } else {
+                              status = "Не удалось загрузить видео."
+                          }
+                      }
+                  }
+              }
+
+              private func create() async {
+                  guard let url = videoURL else { return }
+                  busy = true
+                  defer { busy = false }
+                  do {
+                      status = "Конвертирую…"
+                      try await LivePhotoBuilder.makeAndSave(from: url, maxSeconds: seconds)
+                      status = "Сохранено в Фото. Открой его → Настройки → Обои → Добавить новые → Фото."
+                  } catch {
+                      status = "Ошибка: \(error.localizedDescription)"
+                  }
+              }
+          }
+          EOF_FILE
+          cat > Sources/LivePhotoBuilder.swift <<'EOF_FILE'
+          import AVFoundation
+          import Photos
+          import ImageIO
+          import UniformTypeIdentifiers
+
+          enum LivePhotoError: LocalizedError {
+              case noVideoTrack
+              case stillFailed
+              case writerFailed(String)
+              case noPermission
+
+              var errorDescription: String? {
+                  switch self {
+                  case .noVideoTrack: return "В файле нет видеодорожки."
+                  case .stillFailed: return "Не удалось создать ключевое фото."
+                  case .writerFailed(let m): return "Ошибка записи видео: \(m)"
+                  case .noPermission: return "Нет доступа к Фото. Разреши в Настройках."
+                  }
+              }
+          }
+
+          enum LivePhotoBuilder {
+
+              static func mark(_ step: String) {
+                  UserDefaults.standard.set(step, forKey: "lastStep")
+                  UserDefaults.standard.synchronize()
+              }
+
+              static func makeAndSave(from sourceURL: URL, maxSeconds: Double) async throws {
+                  mark("1 доступ к Фото")
+                  let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                  guard status == .authorized || status == .limited else { throw LivePhotoError.noPermission }
+
+                  let id = UUID().uuidString
+                  let tmp = FileManager.default.temporaryDirectory
+                  let videoOut = tmp.appendingPathComponent("\(id).mov")
+                  let photoOut = tmp.appendingPathComponent("\(id).jpg")
+                  defer {
+                      try? FileManager.default.removeItem(at: videoOut)
+                      try? FileManager.default.removeItem(at: photoOut)
+                  }
+
+                  mark("2 чтение видео")
+                  let asset = AVURLAsset(url: sourceURL)
+                  let duration = try await asset.load(.duration)
+                  let secs = duration.seconds.isFinite && duration.seconds > 0 ? duration.seconds : maxSeconds
+                  let limit = CMTime(seconds: min(maxSeconds, secs), preferredTimescale: 600)
+
+                  try await writeVideo(asset: asset, limit: limit, identifier: id, to: videoOut)
+                  mark("8 ключевое фото")
+                  try await writeStill(asset: asset, identifier: id, to: photoOut)
+                  mark("9 сохранение в Фото")
+                  try await save(photo: photoOut, video: videoOut)
+                  mark("done")
+              }
+
+              // MARK: - Still image
+
+              private static func writeStill(asset: AVAsset, identifier: String, to url: URL) async throws {
+                  let gen = AVAssetImageGenerator(asset: asset)
+                  gen.appliesPreferredTrackTransform = true
+                  gen.requestedTimeToleranceBefore = .zero
+                  gen.requestedTimeToleranceAfter = .zero
+                  let (cg, _) = try await gen.image(at: .zero)
+
+                  guard let dest = CGImageDestinationCreateWithURL(
+                      url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+                      throw LivePhotoError.stillFailed
+                  }
+                  let props: [String: Any] = [
+                      kCGImagePropertyMakerAppleDictionary as String: ["17": identifier],
+                      kCGImageDestinationLossyCompressionQuality as String: 0.95
+                  ]
+                  CGImageDestinationAddImage(dest, cg, props as CFDictionary)
+                  guard CGImageDestinationFinalize(dest) else { throw LivePhotoError.stillFailed }
+              }
+
+              // MARK: - Video
+
+              private static func writeVideo(asset: AVAsset, limit: CMTime,
+                                             identifier: String, to url: URL) async throws {
+                  mark("3 дорожка видео")
+                  guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+                      throw LivePhotoError.noVideoTrack
+                  }
+                  let size = try await track.load(.naturalSize)
+                  let transform = try await track.load(.preferredTransform)
+                  let w = max(2, Int(size.width) / 2 * 2)
+                  let h = max(2, Int(size.height) / 2 * 2)
+
+                  mark("4 reader")
+                  let reader = try AVAssetReader(asset: asset)
+                  reader.timeRange = CMTimeRange(start: .zero, duration: limit)
+                  let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+                  ])
+                  output.alwaysCopiesSampleData = false
+                  guard reader.canAdd(output) else { throw LivePhotoError.writerFailed("reader.canAdd") }
+                  reader.add(output)
+
+                  mark("5 writer")
+                  try? FileManager.default.removeItem(at: url)
+                  let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+                  writer.metadata = [contentIdentifierItem(identifier)]
+
+                  let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
+                      AVVideoCodecKey: AVVideoCodecType.h264,
+                      AVVideoWidthKey: w,
+                      AVVideoHeightKey: h,
+                      AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 12_000_000]
+                  ])
+                  videoInput.transform = transform
+                  videoInput.expectsMediaDataInRealTime = false
+
+                  mark("6 metadata track")
+                  let spec: [String: Any] = [
+                      "Identifier": "mdta/com.apple.quicktime.still-image-time",
+                      "DataType": "com.apple.metadata.datatype.int8"
+                  ]
+                  var formatDesc: CMFormatDescription?
+                  let st = CMMetadataFormatDescriptionCreateWithMetadataSpecifications(
+                      allocator: kCFAllocatorDefault,
+                      metadataType: kCMMetadataFormatType_Boxed,
+                      metadataSpecifications: [spec] as CFArray,
+                      formatDescriptionOut: &formatDesc)
+                  guard st == noErr, let formatDesc else {
+                      throw LivePhotoError.writerFailed("metadata format \(st)")
+                  }
+                  let metaInput = AVAssetWriterInput(mediaType: .metadata, outputSettings: nil,
+                                                     sourceFormatHint: formatDesc)
+                  let adaptor = AVAssetWriterInputMetadataAdaptor(assetWriterInput: metaInput)
+
+                  guard writer.canAdd(videoInput) else { throw LivePhotoError.writerFailed("canAdd video") }
+                  writer.add(videoInput)
+                  guard writer.canAdd(metaInput) else { throw LivePhotoError.writerFailed("canAdd meta") }
+                  writer.add(metaInput)
+
+                  mark("7a start writing")
+                  guard writer.startWriting() else {
+                      throw LivePhotoError.writerFailed(writer.error?.localizedDescription ?? "startWriting")
+                  }
+                  writer.startSession(atSourceTime: .zero)
+                  mark("7b start reading")
+                  guard reader.startReading() else {
+                      throw LivePhotoError.writerFailed(reader.error?.localizedDescription ?? "startReading")
+                  }
+
+                  mark("7c metadata append")
+                  let group = AVTimedMetadataGroup(
+                      items: [stillImageTimeItem()],
+                      timeRange: CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 30)))
+                  if metaInput.isReadyForMoreMediaData {
+                      adaptor.append(group)
+                  }
+                  metaInput.markAsFinished()
+
+                  mark("7d frames")
+                  let queue = DispatchQueue(label: "livewall.writer")
+                  await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                      videoInput.requestMediaDataWhenReady(on: queue) {
+                          while videoInput.isReadyForMoreMediaData {
+                              if let buf = output.copyNextSampleBuffer() {
+                                  if !videoInput.append(buf) {
+                                      videoInput.markAsFinished()
+                                      cont.resume()
+                                      return
+                                  }
+                              } else {
+                                  videoInput.markAsFinished()
+                                  cont.resume()
+                                  return
+                              }
+                          }
+                      }
+                  }
+                  mark("7e finish")
+                  await writer.finishWriting()
+                  if writer.status != .completed {
+                      throw LivePhotoError.writerFailed(writer.error?.localizedDescription ?? "finish")
+                  }
+              }
+
+              private static func contentIdentifierItem(_ id: String) -> AVMetadataItem {
+                  let item = AVMutableMetadataItem()
+                  item.keySpace = .quickTimeMetadata
+                  item.key = AVMetadataKey.quickTimeMetadataKeyContentIdentifier as NSString
+                  item.value = id as NSString
+                  item.dataType = "com.apple.metadata.datatype.UTF-8"
+                  return item
+              }
+
+              private static func stillImageTimeItem() -> AVMetadataItem {
+                  let item = AVMutableMetadataItem()
+                  item.keySpace = .quickTimeMetadata
+                  item.key = "com.apple.quicktime.still-image-time" as NSString
+                  item.value = 0 as NSNumber
+                  item.dataType = "com.apple.metadata.datatype.int8"
+                  return item
+              }
+
+              // MARK: - Save
+
+              private static func save(photo: URL, video: URL) async throws {
+                  try await PHPhotoLibrary.shared().performChanges {
+                      let req = PHAssetCreationRequest.forAsset()
+                      req.addResource(with: .photo, fileURL: photo, options: nil)
+                      let opts = PHAssetResourceCreationOptions()
+                      opts.shouldMoveFile = false
+                      req.addResource(with: .pairedVideo, fileURL: video, options: opts)
+                  }
+              }
+          }
+          EOF_FILE
+      - name: Install XcodeGen and generate project
+        run: |
+          brew install xcodegen
+          cd LiveWall && xcodegen generate
+      - name: Build unsigned
+        run: |
+          cd LiveWall
+          xcodebuild -project LiveWall.xcodeproj -scheme LiveWall \
+            -configuration Release -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Package IPA
+        run: |
+          cd LiveWall
+          mkdir Payload
+          cp -r build/Build/Products/Release-iphoneos/LiveWall.app Payload/
+          zip -r LiveWall.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveWall-ipa
+          path: LiveWall/LiveWall.ipa
